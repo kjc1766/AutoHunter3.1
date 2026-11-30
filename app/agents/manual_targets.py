@@ -65,7 +65,10 @@ def _normalize_url(token: str) -> tuple[str, str]:
         return "", ""
     if "://" in raw:
         parsed = safe_urlparse(raw)
-        # 重建：保留 scheme/netloc/path/query，丢掉 fragment
+        # 重建：保留 scheme/netloc/path/query/fragment。
+        # 注意 fragment 必须保留 —— 实测用户粘 `https://x/a.jsp#/route?id=1` 时，
+        # 之前这里硬编码 "" 把 # 后面全截掉，导致 SPAs 的 hash 路由入口丢失
+        # （前端路由把真实路径写在 # 后，截掉就只剩一个静态壳页面）。
         path = parsed.path or ""
         # 根路径 `/` 可省略，避免无意义差异
         if path == "/":
@@ -76,7 +79,7 @@ def _normalize_url(token: str) -> tuple[str, str]:
             path,
             "",
             parsed.query or "",
-            "",
+            parsed.fragment or "",
         ))
         return url, host
     return ensure_scheme(host), host
@@ -124,8 +127,18 @@ def parse_manual_targets(raw: list[str] | str) -> list[dict[str, Any]]:
         order.append(key)
 
     for line in lines:
-        if not line or line.startswith("#"):
+        # 注释行判定：以 # 开头且「不像 URL」才算注释。
+        # 历史问题：无条件 `line.startswith("#")` 会把 `https://...` 里带 # 的
+        # 内容（或用户整行粘贴的 `#https://x`）误当注释整行丢弃。
+        if not line:
             continue
+        if line.startswith("#") and "://" not in line and "." not in line:
+            continue
+        # 用户可能整行以 # 开头粘 URL：`#https://x.cn/a` → 去掉首 #
+        if line.startswith("#") and ("://" in line or _looks_like_target_token(line[1:])):
+            line = line.lstrip("#").strip()
+            if not line:
+                continue
 
         # 1) 整行就是 (IP)
         m_ip = _PAREN_IP_LINE.match(line)
