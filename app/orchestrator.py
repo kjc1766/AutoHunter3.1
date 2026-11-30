@@ -148,6 +148,9 @@ _TRACE_LONG_KEYS = ("error_copy", "diagnostic", "detail")
 # 活跃 worker 可继续运行到 WORKER_MAX_WALL_TIMEOUT，避免深挖正在推进时被 30min 一刀切。
 WORKER_WALL_TIMEOUT = float(os.environ.get("WORKER_WALL_TIMEOUT", "1800"))
 WORKER_IDLE_TIMEOUT = float(os.environ.get("WORKER_IDLE_TIMEOUT", str(WORKER_WALL_TIMEOUT)))
+# worker 存活心跳间隔（秒）。用于「请求进行中」续期，避免长阻塞请求被误判空闲超时。
+# 设 0 可关闭。必须显著小于 WORKER_IDLE_TIMEOUT（默认 1800），否则起不到续命作用。
+HEARTBEAT_INTERVAL = float(os.environ.get("WORKER_HEARTBEAT_INTERVAL", "60"))
 WORKER_MAX_WALL_TIMEOUT = float(os.environ.get("WORKER_MAX_WALL_TIMEOUT", str(max(WORKER_WALL_TIMEOUT * 4, WORKER_WALL_TIMEOUT))))
 WORKER_WAIT_POLL_INTERVAL = float(os.environ.get("WORKER_WAIT_POLL_INTERVAL", "10"))
 # 等待 worker 并发位的超时：并发位被幽灵线程长期占住时 acquire 可能永远等不到，
@@ -2720,9 +2723,35 @@ class TaskRunner:
                             pop_directive=lambda: self._pop_directive(target_id),
                             task_id=task_id)
             worker_holder["worker"] = worker
+            # ---- 请求进行中的心跳续期 ----
+            # 问题：_worker_last_activity 只在 worker emit 事件时才刷新（见 _update_live）。
+            # 如果 worker 正卡在一个不回包的 HTTP 请求 / 慢速 shell 上，期间零事件，
+            # 心跳就停住 —— 1800s 后判「空闲超时」强制回收。
+            # 实测：xiaoyouhui.byau.edu.cn 反复超时 76 次（该站 WAF 403 + DNS 只给 IPv6
+            # 而容器无 IPv6 出口，connect 阶段能吃掉几分钟），目标本身用 curl 只要 0.09s。
+            #
+            # 修法：worker 存活期间起一个轻量心跳线程，每 HEARTBEAT_INTERVAL 秒刷新一次。
+            # 注意只刷新「存活」信号，不代表「进度」—— 真正卡死仍有 max wall 兜底；
+            # 且 emit 事件时照样刷新，两者取较新值，不会掩盖真实空闲。
+            _hb_stop = threading.Event()
+
+            def _heartbeat() -> None:
+                while not _hb_stop.wait(HEARTBEAT_INTERVAL):
+                    try:
+                        self._worker_last_activity[target_id] = loop.time()
+                        st = self._live.get(target_id)
+                        if st is not None:
+                            st["last_activity_at"] = _now_iso()
+                    except Exception:
+                        return
+
+            _hb_thread = threading.Thread(
+                target=_heartbeat, name=f"hb-{target_id[:8]}", daemon=True)
+            _hb_thread.start()
             try:
                 return worker.run().model_dump(mode="json")
             finally:
+                _hb_stop.set()
                 # 正常完成的清理：只杀残留子进程，绝不 set cancel_event。
                 # （历史事故根因：这里曾调 cancel_running() 顺带 set 了 cancel_event，
                 #  导致每个正常完成的 worker 都被下方 externally_cancelled 判定误判为"被取消"而丢弃结果，

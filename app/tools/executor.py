@@ -48,6 +48,14 @@ _WORKDIR_MAX_BYTES = int(os.environ.get("WORKER_WORKDIR_MAX_BYTES", str(50 * 102
 _WORKDIR_RESCAN_EVERY = 32
 _SHELL_CAPTURE_MAX_BYTES = int(os.environ.get("WORKER_SHELL_CAPTURE_MAX_BYTES", str(512 * 1024)))
 _HTTP_MAX_BYTES = int(os.environ.get("WORKER_HTTP_MAX_BYTES", str(1024 * 1024)))
+
+# HTTP 分项超时（秒）。原先是单值 20，connect 也会吃满 20s，遇到
+# 「DNS 返回 IPv6 但容器无 IPv6 出口」的站点会长时间卡在 connect。
+_HTTP_TIMEOUT_CONNECT = float(os.environ.get("WORKER_HTTP_CONNECT_TIMEOUT", "8"))
+_HTTP_TIMEOUT_READ = float(os.environ.get("WORKER_HTTP_READ_TIMEOUT", "20"))
+_HTTP_TIMEOUT_WRITE = float(os.environ.get("WORKER_HTTP_WRITE_TIMEOUT", "20"))
+_HTTP_TIMEOUT_POOL = float(os.environ.get("WORKER_HTTP_POOL_TIMEOUT", "20"))
+_HTTP_TIMEOUT_TOTAL = float(os.environ.get("WORKER_HTTP_TOTAL_TIMEOUT", "45"))
 # 单次取数行数上限（最小充分取证）。证明"能拿到"不需要"全拿走"：
 # 超过这个行数的响应会被截断并提示改用 LIMIT 样本 + COUNT(*)。
 # 这是提示词「禁止全量脱库」之外的代码层兜底，防止模型无视文本约束真的拖库。
@@ -715,7 +723,19 @@ class ToolExecutor:
         if self._client is None or self._client.is_closed:
             kwargs: dict[str, Any] = {
                 "verify": False,
-                "timeout": 20,
+                # 分项超时：原来单值 timeout=20 会让 connect 也吃满 20s。
+                # 实测隐患：目标域名 DNS 优先返回 IPv6（如 xiaoyouhui.byau.edu.cn →
+                # 2001:250:7814:81::aaaa），但容器没有 IPv6 出口 —— connect 会耗完
+                # 全部重传时间才回退 IPv4，单个请求就能拖掉几分钟，worker 期间不产生
+                # 任何事件 → 心跳停住 → 被判「空闲超时 1800s」强制回收（实测 76 次）。
+                # connect 压到 8s：正常站点握手远低于此，不可达则快速失败转下一个地址。
+                "timeout": httpx.Timeout(
+                    _HTTP_TIMEOUT_TOTAL,      # 整体上限
+                    connect=_HTTP_TIMEOUT_CONNECT,
+                    read=_HTTP_TIMEOUT_READ,
+                    write=_HTTP_TIMEOUT_WRITE,
+                    pool=_HTTP_TIMEOUT_POOL,
+                ),
                 "follow_redirects": False,
                 "headers": {"User-Agent": BROWSER_UA},
                 "limits": httpx.Limits(
