@@ -151,6 +151,13 @@ WORKER_IDLE_TIMEOUT = float(os.environ.get("WORKER_IDLE_TIMEOUT", str(WORKER_WAL
 # worker 存活心跳间隔（秒）。用于「请求进行中」续期，避免长阻塞请求被误判空闲超时。
 # 设 0 可关闭。必须显著小于 WORKER_IDLE_TIMEOUT（默认 1800），否则起不到续命作用。
 HEARTBEAT_INTERVAL = float(os.environ.get("WORKER_HEARTBEAT_INTERVAL", "60"))
+# tick 卡死判定阈值（秒）。正常 tick 每 LOOP_INTERVAL(3s) 一轮；
+# 单轮耗时超过此值即认为卡死，watchdog 会记日志并把 runner 收成 paused，
+# 避免「status=running 但永远不派发」这种静默停摆（2026-12-02 实测事故）。
+TICK_STALL_TIMEOUT = float(os.environ.get("TASK_TICK_STALL_TIMEOUT", "180"))
+# 单个 tick 内部派发环节的超时（秒）。_pop_queued 等 DB 操作若挂住，
+# 用它兜住，避免整轮 tick 无限等待。
+TICK_DISPATCH_TIMEOUT = float(os.environ.get("TASK_TICK_DISPATCH_TIMEOUT", "45"))
 WORKER_MAX_WALL_TIMEOUT = float(os.environ.get("WORKER_MAX_WALL_TIMEOUT", str(max(WORKER_WALL_TIMEOUT * 4, WORKER_WALL_TIMEOUT))))
 WORKER_WAIT_POLL_INTERVAL = float(os.environ.get("WORKER_WAIT_POLL_INTERVAL", "10"))
 # 等待 worker 并发位的超时：并发位被幽灵线程长期占住时 acquire 可能永远等不到，
@@ -192,6 +199,14 @@ BLOCK_BACKOFF_BASE_SEC = float(os.environ.get("BLOCK_BACKOFF_BASE_SEC", "600"))
 BLOCK_BACKOFF_MAX_SEC = float(os.environ.get("BLOCK_BACKOFF_MAX_SEC", "21600"))
 # 受阻累计到这么多次仍未解除，才真正收敛为 dead（避免永远空耗预算）
 BLOCK_MAX_ATTEMPTS = max(1, int(os.environ.get("BLOCK_MAX_ATTEMPTS", "4")))
+# waiting 目标的总滞留上限（小时）。block_count 到 BLOCK_MAX_ATTEMPTS 才转 dead，
+# 但若某条目标的 blocked_at 从未被正确写入（或 unblock_condition 是无法解析的自由文本），
+# 它会永远躺在 waiting 不动 —— 同时让 busy 恒为 True、任务永远不能转 idle。
+# 实测（2026-12-02）：一条 waitng 的 unblock_condition 是
+# 「提供一个有效的南京农业大学统一身份认证(CAS)账号并完成 SSO 登录…」这种纯人话，
+# _prereq_signature 永远解析不出类型，于是永不复活也永不收敛。
+# 超过此上限直接收敛为 dead，理由写明「需人工提供凭据」，不再占位。
+WAITING_MAX_STAY_HOURS = float(os.environ.get("WAITING_MAX_STAY_HOURS", "48"))
 
 # ---- 排队超时收敛：防止队列无限积压 ----
 # 实测旧机排队 977 个（最久 10 天）、新机 724 个（最久 6.8 天）。
@@ -574,6 +589,15 @@ class TaskRunner:
     def __init__(self, task_id: str):
         self.task_id = task_id
         self._stop = asyncio.Event()
+        # ---- tick 存活心跳 ----
+        # 实测事故（2026-12-02 新机）：任务 status=running、queued=194，但 live_workers=0，
+        # 20 分钟内零事件零日志。进程活着（主线程 wchan=ep_poll），HTTP 正常，
+        # 说明 tick 卡在内部某个 await 上不返回 —— 而系统没有任何机制能发现。
+        # 这里记录 tick 开始/结束时间，供外部 watchdog 判定「卡死」。
+        self._tick_started_at: float = 0.0    # monotonic，本轮 tick 开始时刻
+        self._tick_finished_at: float = 0.0   # monotonic，上一轮 tick 结束时刻
+        self._tick_count: int = 0
+        self._tick_stall_reported_at: float = 0.0
         self._active_workers: dict[str, asyncio.Task] = {}
         self._worker_cancel_events: dict[str, threading.Event] = {}
         self._cancelled_targets: set[str] = set()
@@ -738,9 +762,14 @@ class TaskRunner:
             logger.debug("persist worker trace failed task=%s kind=%s", task_id[:8], kind, exc_info=True)
 
     def diagnostic_snapshot(self) -> dict:
+        now = asyncio.get_running_loop().time() if self._tick_started_at else 0.0
+        tick_elapsed = (now - self._tick_started_at) if now and self._tick_started_at else 0.0
         return {
             "task_id": self.task_id,
             "stopped": self._stop.is_set(),
+            "tick_count": self._tick_count,
+            "tick_elapsed_sec": round(tick_elapsed, 1),
+            "tick_stalled": bool(now and tick_elapsed > TICK_STALL_TIMEOUT),
             "active_workers": len(self._active_workers),
             "worker_cancel_events": len(self._worker_cancel_events),
             "review_inflight": len(self._review_inflight),
@@ -914,7 +943,10 @@ class TaskRunner:
                 await self.recover(session)
             while not self._stop.is_set():
                 try:
+                    self._tick_started_at = asyncio.get_running_loop().time()
                     await self._tick()
+                    self._tick_finished_at = asyncio.get_running_loop().time()
+                    self._tick_count += 1
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -1034,7 +1066,24 @@ class TaskRunner:
             effective_cap = min(task.concurrency, WORKER_MAX_CONCURRENCY)
             free = effective_cap - len(self._active_workers)
             for _ in range(max(0, free)):
-                target = await self._pop_queued(session)
+                # _pop_queued 内部要查候选 + 装载整簇历史，DB 锁等待时可能长时间不返回。
+                # 实测事故：这一挂导致整个 tick 静默停摆 20 分钟以上，任务仍显示 running
+                # 但 0 worker 在跑。用 wait_for 兜住，宁可本轮少派几个也不能卡死主循环。
+                try:
+                    target = await asyncio.wait_for(
+                        self._pop_queued(session), timeout=TICK_DISPATCH_TIMEOUT
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "TaskRunner[%s] _pop_queued 超时(>%ss)，跳过本轮剩余派发",
+                        self.task_id, int(TICK_DISPATCH_TIMEOUT),
+                    )
+                    await self._log(
+                        session, "orchestrator", "dispatch_timeout",
+                        f"派发查询超时(>{int(TICK_DISPATCH_TIMEOUT)}s)，本轮跳过剩余派发",
+                        level="warn",
+                    )
+                    break
                 if not target:
                     break
                 self._spawn_worker(task, target)
@@ -1131,7 +1180,17 @@ class TaskRunner:
             effective_cap = min(task.concurrency, WORKER_MAX_CONCURRENCY)
             free = effective_cap - len(self._active_workers)
             for _ in range(max(0, free)):
-                target = await self._pop_queued(session)
+                # 同第 1 段：DB 锁等待时 _pop_queued 可能长时间不返回，必须兜住。
+                try:
+                    target = await asyncio.wait_for(
+                        self._pop_queued(session), timeout=TICK_DISPATCH_TIMEOUT
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "TaskRunner[%s] _pop_queued 超时(>%ss)，跳过本轮剩余派发",
+                        self.task_id, int(TICK_DISPATCH_TIMEOUT),
+                    )
+                    break
                 if not target:
                     break
                 self._spawn_worker(task, target)
@@ -1253,6 +1312,24 @@ class TaskRunner:
         converged: list[Target] = []
         for t in rows:
             cnt = t.block_count or 0
+            # 滞留超时兜底：blocked_at 缺失或条件无法解析时，目标会永远卡在 waiting。
+            # 超时后收敛为 dead 并在理由里写明需要人工介入，避免占着 busy 位。
+            anchor = t.blocked_at or t.updated_at or t.created_at
+            if WAITING_MAX_STAY_HOURS > 0 and anchor is not None:
+                try:
+                    stay_h = (now - anchor).total_seconds() / 3600.0
+                except Exception:
+                    stay_h = 0.0
+                if stay_h >= WAITING_MAX_STAY_HOURS:
+                    t.status = "dead"
+                    t.dead_reason = (
+                        f"[受阻等待超 {int(WAITING_MAX_STAY_HOURS)}h 未解除] "
+                        f"{(t.block_reason or t.unblock_condition or '需人工提供前置条件')[:110]}"
+                    )[:300]
+                    t.assigned_worker = ""
+                    t.heartbeat_at = None
+                    converged.append(t)
+                    continue
             if cnt >= BLOCK_MAX_ATTEMPTS:
                 t.status = "dead"
                 t.dead_reason = (
@@ -4698,6 +4775,56 @@ class OrchestratorManager:
         task_ids = list(self._runners.keys())
         await asyncio.gather(*(self.stop(task_id) for task_id in task_ids), return_exceptions=True)
         shutdown_agent_executor()
+
+    async def watch_tick_stalls(self, interval: float = 30.0) -> None:
+        """tick 卡死看门狗：定期检查每个 runner 的当前 tick 是否超时。
+
+        背景（2026-12-02 新机实测）：任务 status=running、queued=194，
+        但 live_workers=0，20 分钟零事件零日志。进程活着、HTTP 正常、
+        主线程在 ep_poll —— tick 卡在内部某个 await 上不返回，
+        而原有代码没有任何机制能发现这种「静默停摆」。
+
+        处置：超时则记一条 task_event（用户在看板上能看到「tick 卡死」），
+        并把 runner 的 _stop 置位，让 run_forever 退出，随后由
+        _pause_after_loop_exit 收成 paused —— 用户点重启即可恢复，
+        比「永远显示 running 但什么都不干」透明得多。
+        """
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                loop_now = asyncio.get_running_loop().time()
+                for task_id, runner in list(self._runners.items()):
+                    started = runner._tick_started_at
+                    if not started or runner._stop.is_set():
+                        continue
+                    elapsed = loop_now - started
+                    if elapsed <= TICK_STALL_TIMEOUT:
+                        continue
+                    # 同一轮卡死只报一次，避免刷屏
+                    if runner._tick_stall_reported_at == started:
+                        continue
+                    runner._tick_stall_reported_at = started
+                    logger.error(
+                        "TaskRunner[%s] tick 卡死：当前 tick 已运行 %.0fs（阈值 %.0fs），"
+                        "强制停止该 runner 以恢复可观测性",
+                        task_id, elapsed, TICK_STALL_TIMEOUT,
+                    )
+                    try:
+                        async with SessionLocal() as s:
+                            await runner._log(
+                                s, "orchestrator", "tick_stalled",
+                                f"主循环单轮 tick 已运行 {int(elapsed)} 秒（阈值 "
+                                f"{int(TICK_STALL_TIMEOUT)}s），判定卡死并停止该任务；"
+                                f"请重新启动任务恢复派发",
+                                level="error", elapsed_s=int(elapsed),
+                            )
+                    except Exception:
+                        logger.exception("TaskRunner[%s] 记录 tick 卡死事件失败", task_id)
+                    runner._stop.set()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("tick 卡死看门狗异常（忽略，继续下一轮）")
 
 
 manager = OrchestratorManager()

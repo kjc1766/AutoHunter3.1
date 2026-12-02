@@ -131,6 +131,9 @@ async def lifespan(app: FastAPI):
     wal_task = asyncio.create_task(run_periodic_wal_checkpoint())
     event_cleanup_task = asyncio.create_task(run_periodic_event_cleanup())
     traffic_cleanup_task = asyncio.create_task(run_periodic_traffic_cleanup())
+    # tick 卡死看门狗：2026-12-02 实测「status=running 但 0 worker 静默 20 分钟」，
+    # 需要独立监控才能发现并处置。
+    tick_watchdog_task = asyncio.create_task(manager.watch_tick_stalls())
     await init_db()
     await init_settings_cache()
     await init_proxy_cache()
@@ -166,7 +169,8 @@ async def lifespan(app: FastAPI):
         wal_task.cancel()
         event_cleanup_task.cancel()
         traffic_cleanup_task.cancel()
-        for t in (lag_monitor, cleanup_task, memory_task, backup_task, wal_task, event_cleanup_task, traffic_cleanup_task):
+        tick_watchdog_task.cancel()
+        for t in (lag_monitor, cleanup_task, memory_task, backup_task, wal_task, event_cleanup_task, traffic_cleanup_task, tick_watchdog_task):
             try:
                 await t
             except asyncio.CancelledError:
