@@ -16,10 +16,10 @@
 
 **一台机器 = 24×7 不停歇的挖洞平台。你只当「人工复审员」，醒来几分钟完成裁决。**
 
-[![Stars](https://img.shields.io/github/stars/kjc1766/AutoHunter2.1?style=flat-square&logo=github&color=f5c518)](https://github.com/kjc1766/AutoHunter2.1/stargazers)
-[![Forks](https://img.shields.io/github/forks/kjc1766/AutoHunter2.1?style=flat-square&logo=github)](https://github.com/kjc1766/AutoHunter2.1/network/members)
-[![Issues](https://img.shields.io/github/issues/kjc1766/AutoHunter2.1?style=flat-square&logo=github)](https://github.com/kjc1766/AutoHunter2.1/issues)
-[![Last Commit](https://img.shields.io/github/last-commit/kjc1766/AutoHunter2.1?style=flat-square)](https://github.com/kjc1766/AutoHunter2.1/commits)
+[![Stars](https://img.shields.io/github/stars/kjc1766/AutoHunter3.1?style=flat-square&logo=github&color=f5c518)](https://github.com/kjc1766/AutoHunter3.1/stargazers)
+[![Forks](https://img.shields.io/github/forks/kjc1766/AutoHunter3.1?style=flat-square&logo=github)](https://github.com/kjc1766/AutoHunter3.1/network/members)
+[![Issues](https://img.shields.io/github/issues/kjc1766/AutoHunter3.1?style=flat-square&logo=github)](https://github.com/kjc1766/AutoHunter3.1/issues)
+[![Last Commit](https://img.shields.io/github/last-commit/kjc1766/AutoHunter3.1?style=flat-square)](https://github.com/kjc1766/AutoHunter3.1/commits)
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Vue](https://img.shields.io/badge/Vue-3-4FC08D?style=flat-square&logo=vue.js&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-Compose%20v2-2496ED?style=flat-square&logo=docker&logoColor=white)
@@ -56,6 +56,49 @@
 - 未证实两次自动归档，不再无限重审
 - `database is locked` 退避重试，不再判死目标
 - 事件日志 7 天自动归档，库不再无限膨胀
+
+</td></tr>
+</table>
+
+<br>
+
+### 3.1 相比 2.1，又多了什么
+
+<table>
+<tr><td width="50%" valign="top">
+
+**🔍 接口穷举三板斧（3.1 核心）**
+
+- **chunk 递归**：JS 主包按 chunk 递归解析，不再只扒入口
+- **相对路径拼接**：还原 `axios.create({baseURL})` 动态前缀
+- **分号矩阵绕过**：`/api/x;.js`、`/api/;/x` 等 WAF 变体
+- **实测**：单站从「抽 522 只派 80」修到全量派发
+
+</td><td width="50%" valign="top">
+
+**🚦 流量记录 + 规则拦截**
+
+- **traffic**：worker 每次真实请求落库，可检索/回放
+- **intercept**：可配置拦截规则，命中即暂停等人工确认
+- **前端横幅**：`ask` 类拦截主动弹「待确认操作」
+
+</td></tr>
+<tr><td width="50%" valign="top">
+
+**🎯 高危端点自动提权**
+
+- 泛化路线跑完后，把命中的**高危接口**单独提权成新目标
+- 选点精度校验：只认真实可打路径或明确 API 段
+- **实测**：31 个脏目标（裸域名/候选列表/query 残缺）全部被拦
+
+</td><td width="50%" valign="top">
+
+**🛡 稳定性（3.1 修复最多的地方）**
+
+- **worker 心跳续期**：长阻塞请求不再误判空闲超时（实测 65 次 → 0 次）
+- **tick 看门狗**：单轮超 180s 判卡死并处理
+- **派发超时保护**：单查询超 45s 跳过本轮
+- **HTTP 分项超时**：connect 单独压到 8s
 
 </td></tr>
 </table>
@@ -575,7 +618,70 @@ LLM 判官本身调用失败时，也不再推成「漏洞不成立」。
 
 ---
 
-### 十、诚实的评价
+### 十、3.1 增量（相对 2.1）
+
+#### 10.1 接口穷举三板斧
+
+2.1 的问题：SPA 主包能扒，但 `webpack` 拆出来的 chunk 只下载入口，业务接口藏在二级 chunk 里；动态 `baseURL` 拼接还原不出来；WAF 会拦 `/api/x` 这种规整路径。
+
+| 改动 | 说明 |
+|---|---|
+| **chunk 递归** | 从入口 chunk 顺着 `__webpack_require__` 与 manifest 递归拉取，直到没有新 chunk |
+| **相对路径拼接** | 识别 `axios.create({baseURL:'/api'})`、`fetch(prefix + path)` 等模式，把裸路径补全成完整接口 |
+| **分号矩阵绕过** | 生成 `/api/x;.js`、`/api/;/x`、`/api/x%3b` 等变体，绕过「字面量 `.git`/`/admin`」这类签名匹配 |
+
+**实测**：某教务系统从「1924 个路径只提取 257 个接口」修到全量提取并派发；某站 deep 模式从「522 只给 80」修到全量。
+
+#### 10.2 流量记录（traffic）与可配置拦截（intercept）
+
+- `traffic`：worker 每次真实请求的完整报文落库，可按任务/主机检索与回放。排查「为什么这个接口没打进」时不用再靠猜
+- `intercept`：规则命中即暂停该请求，等人工放行或改写。适合「不要真的删数据」「不要爆破登录」这类场景
+- 前端：`ask` 类拦截会在任务页顶部弹横幅，点一下就能确认，不用守着看板
+
+#### 10.3 高危端点自动提权
+
+**问题**：泛化路线（`site_f01..f26`）是「站点级」的扫描，跑完只写一句覆盖记录。命中高危接口（文件上传/导出/命令执行）时，这些接口并没有被单独挖穿。
+
+**做法**：泛化路线跑完后，从 `coverage` 里捞出命中的高危端点，**提权成独立目标**（`source=site_focus_risk0/1/2`，按分数分级），单独派 worker。
+
+**精度校验**（踩过坑后加的）：
+
+```
+放行：路径带后端后缀（.jsp/.do/.aspx/.php/.psp/.json/.wsdl…）
+      或含明确 API 段（/api/ /actuator/ /druid/ /saml2/ /oauth /cas/）
+拒绝：裸域名、纯目录、含逗号顿号竖线的合并串、末尾分隔符、
+      query 残缺（downloadTheolFile.do?id= 这种占位符）
+```
+
+**实测**：初版 31 个提权目标全是脏数据（`http://404.58.com/swagger-ui.html,/v2/api-docs,/status` 这种），100% dead 0 洞；加校验后历史死目标全被拦、真实好目标全部保留。
+
+#### 10.4 稳定性（3.1 修得最多）
+
+| 问题 | 根因 | 修法 |
+|---|---|---|
+| **worker 空闲超时频发** 1800s 强杀 | 心跳只在 emit 事件时刷新，长阻塞请求期间零事件 | 起心跳线程每 60s 刷新（`WORKER_HEARTBEAT_INTERVAL`） |
+| **tick 静默停摆无感知** | tick 卡在内部 await 上不返回，无任何监控 | tick 心跳 + 看门狗（180s）+ `tick_stalled` 事件 |
+| **单查询拖垮整轮 tick** | `_pop_queued` DB 锁等待时无限挂 | `asyncio.wait_for(45s)` + `dispatch_timeout` 事件 |
+| **connect 吃满超时** | `httpx.Client(timeout=20)` 单值，connect 也是 20s | 分项超时，connect 单独 8s |
+| **waiting 目标永久滞留** | `unblock_condition` 是 LLM 写的自由中文，签名解析不出类型 | 48h TTL（`WAITING_MAX_STAY_HOURS`），超时收敛 dead |
+| **手动目标 `#` 后被截断** | `urlunparse` 第 6 参硬编码 `""`；`startswith('#')` 当注释 | 保留 fragment；注释判定收紧 |
+| **refill 全线失败** | `_fofa_collect` 用了未定义的 `seen_urls` | 补定义 |
+
+**实测效果**：1800s 空闲超时从每天 65 次降到 0 次。
+
+#### 10.5 其他 3.1 改动
+
+- **URL 级去重**：原来只按 host 去重，实测 36-40% 重复
+- **永久性受阻直接判 dead**，不再空等 6.7 小时指数退避
+- **排队超时自动收敛**：排队超 168h 且从未开工的目标自动 skipped
+- **`busy_timeout` 5s → 20s**，缓解 `database is locked`
+- **AI 未采纳 / 同类聚合** 支持「复制全部 Markdown」「导出 .md」
+- **`http_request` 请求头 dict 崩溃**修复
+- **`schemas.Review` 缺 `uncertain_attempts` 导致审核全线失败**修复
+
+---
+
+### 十一、诚实的评价
 
 **做得好的**：
 
@@ -587,8 +693,8 @@ LLM 判官本身调用失败时，也不再推成「漏洞不成立」。
 
 - `tests/` 78 个测试文件**一行没改，也从没跑过**（容器里没装 pytest）。新加的功能只有 `tests_repro_guard.py` / `tests_quota_guard.py` 两个手工回归脚本
 - 相当一部分改动是策略规则（正则、阈值、词表），这类代码天然脆弱
-- `orchestrator.py` 已 4428 行，`_pop_queued` 单函数 245 行
-- **已知未做**：swagger 被禁时无法发现 API（如 RuoYi 关掉 `/v3/api-docs` 后看不到 `/api/pool/*` 业务线）。计划在 3.1 引入基于 Playwright 的运行时接口收割（mock 登录撑开前端 → 录制 XHR）
+- `orchestrator.py` 已超过 4800 行，`_pop_queued` 单函数 245 行
+- **已知未做**：swagger 被禁时无法发现 API（如 RuoYi 关掉 `/v3/api-docs` 后看不到 `/api/pool/*` 业务线）。3.1 的 chunk 递归能缓解一部分（从 JS 里反推接口），但完整方案仍是基于 Playwright 的运行时接口收割（mock 登录撑开前端 → 录制 XHR），尚未实现
 
 ## 这是什么
 
@@ -643,7 +749,7 @@ curl -fsSL https://get.docker.com | sh && sudo systemctl enable --now docker
 sudo usermod -aG docker $USER && newgrp docker      # 免 sudo，重登生效
 
 # 2. 拉代码 + 一键部署（交互式引导：填 LLM/FOFA Key → 自动生成令牌 → 构建启动）
-git clone https://github.com/StanleyNull/AutoHunter.git autohunter && cd autohunter
+git clone https://github.com/kjc1766/AutoHunter3.1.git autohunter && cd autohunter
 bash scripts/install.sh
 ```
 
@@ -667,7 +773,7 @@ sudo firewall-cmd --permanent --add-port=18800/tcp && sudo firewall-cmd --reload
 2. 装 [Docker Desktop](https://www.docker.com/products/docker-desktop/)，安装勾选 “Use WSL 2 based engine”。打开 **Settings → Resources → WSL Integration**，打开集成并**勾选 Ubuntu**。
 3. 在 **Ubuntu 终端**（不要用空的 WSL 壳）里：
    ```bash
-   git clone https://github.com/StanleyNull/AutoHunter.git autohunter && cd autohunter
+   git clone https://github.com/kjc1766/AutoHunter3.1.git autohunter && cd autohunter
    bash scripts/install.sh
    ```
 4. 访问 `http://localhost:18800/`。
@@ -686,7 +792,7 @@ sudo firewall-cmd --permanent --add-port=18800/tcp && sudo firewall-cmd --reload
 <br>
 
 1. 装 [Docker Desktop for Mac](https://www.docker.com/products/docker-desktop/)（Apple Silicon / Intel 均支持）并启动。
-2. `git clone https://github.com/StanleyNull/AutoHunter.git autohunter && cd autohunter && bash scripts/install.sh`
+2. `git clone https://github.com/kjc1766/AutoHunter3.1.git autohunter && cd autohunter && bash scripts/install.sh`
 3. 访问 `http://localhost:18800/`。
 
 </details>
@@ -794,6 +900,25 @@ body="管理" && org="China Education and Research Network Center"
 > 其余参数（Worker 预算、并发、超时、WAF 等）都有合理默认，见 `.env.example` 注释按需微调。
 > 也支持**不填 `.env`、直接在控制台「设置」页填 LLM/FOFA Key**——存进数据库，优先级高于 `.env`。
 
+<details>
+<summary><b>稳定性相关环境变量（3.1 新增，一般无需修改）</b></summary>
+
+<br>
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `WORKER_HEARTBEAT_INTERVAL` | `60` | worker 心跳间隔（秒），0 关闭。解决长阻塞请求被误判空闲超时 |
+| `WORKER_HTTP_CONNECT_TIMEOUT` | `8` | HTTP connect 超时（秒）。容器无 IPv6 出口时避免 connect 耗满 |
+| `WORKER_HTTP_READ_TIMEOUT` | `20` | HTTP read 超时（秒） |
+| `WORKER_HTTP_TOTAL_TIMEOUT` | `45` | HTTP 整体超时上限（秒） |
+| `TASK_TICK_STALL_TIMEOUT` | `180` | 单轮 tick 判卡死阈值（秒）。超时则写 `tick_stalled` 事件并停止该 runner |
+| `TASK_TICK_DISPATCH_TIMEOUT` | `45` | 单次派发查询超时（秒）。超时跳过本轮，不拖垮整个 tick |
+| `WAITING_MAX_STAY_HOURS` | `48` | waiting 目标滞留上限（小时），超时收敛为 dead 并写明原因 |
+| `WORKER_IDLE_TIMEOUT` | `1800` | worker 无事件空闲超时（秒） |
+| `WORKER_MAX_WALL_TIMEOUT` | `7200` | worker 总时长硬上限（秒），即使一直有事件也强制回收 |
+
+</details>
+
 ---
 
 ## 运维与长期运行
@@ -810,6 +935,30 @@ docker compose up -d --build           # 更新代码后重建
 数据持久化在 Docker volume：`ah_data`（SQLite + 漏洞证据）、`ah_work`（Worker 临时工作区）。**升级/重启不丢数据。**
 
 **备份 / 迁移**：设置页「数据备份」可导出一致的 SQLite 快照（可选打包工作目录）并上传恢复，这是主路径。服务器默认不自动堆快照；若点「在服务器覆盖留一份」，只覆盖 `data/backups/autohunter-latest.db.gz` 这一份，空间不够会拒绝以免把库盘写满。不要用 `cp autohunter.db` 当备份——WAL 模式下直接拷文件很容易拷到半截库。
+
+**健康巡检（3.1 新增）**：长跑期间建议每天看一眼这几个数：
+
+```sql
+-- 队列积压
+SELECT status, COUNT(*) FROM targets GROUP BY status;
+
+-- 近 24h 异常
+SELECT kind, COUNT(*) FROM task_events
+WHERE ts > datetime('now','-24 hours')
+  AND (kind LIKE '%error%' OR kind LIKE '%failed%') GROUP BY kind;
+
+-- worker 空闲超时是否复发
+SELECT COUNT(*) FROM task_events
+WHERE kind='timeout' AND ts > datetime('now','-24 hours');
+
+-- tick 是否卡死过（出现说明看门狗工作过，点重启即可恢复）
+SELECT ts, message FROM task_events WHERE kind='tick_stalled' ORDER BY id DESC LIMIT 5;
+
+-- 派发是否超时
+SELECT ts, message FROM task_events WHERE kind='dispatch_timeout' ORDER BY id DESC LIMIT 5;
+```
+
+**注意**：队列里有 `queued` 目标不代表在跑 —— 先确认这些目标属于哪个任务，停掉的任务其队列会一直挂着。
 
 **开机自启**：`docker compose up -d` 的容器默认 `restart: unless-stopped`，崩溃/重启会自动拉起。若想托管给 systemd：
 
@@ -861,6 +1010,9 @@ hunt.example.com {
 - **资源**：默认按 CPU/内存自动定 Worker 并发（约 1C1G→3，2C4G→8，大机器顶 32），Docker 会读 cgroup 限额。复制 `.env.example` 不必再填线程池。要强制用 `AUTOHUNTER_WORKER_MAX_CONCURRENCY`；每个 Worker 会跑真实工具子进程，小机器把任务并发也调低。
 - **网络**：服务器需能访问 LLM API 和目标网络；走代理要给 Docker/容器配好出网。
 - **重启恢复**：`AUTOHUNTER_RESTORE_ON_STARTUP=1` 时重启自动续跑之前 running 的任务；受限机器设 `0` 只起 Web/API。
+- **目标连不通先别怀疑代码**：用 `socket.connect` 在多台机器上对比同一 IP 的连通性，很多「目标全 dead」实际是服务器出口路由问题（换台机器就正常）。
+- **deep 模式要显式开启**才能全量扒接口，否则只看入口 JS，大量业务接口发现不了。
+- **容器没有 IPv6 出口时**，域名若优先解析出 AAAA 地址，connect 会多耗时间。3.1 把 connect 超时单独压到 8s 就是兜这个。
 
 ---
 
@@ -877,7 +1029,7 @@ hunt.example.com {
 
 ## 贡献与反馈
 
-- 🐛 发现 bug / 有建议 → 提 [Issue](https://github.com/StanleyNull/AutoHunter/issues)
+- 🐛 发现 bug / 有建议 → 提 [Issue](https://github.com/kjc1766/AutoHunter3.1/issues)
 - ⭐ 觉得有用 → 点个 Star 支持一下
 - 🔀 欢迎 Fork 二次开发（保留版权与许可声明）
 - 🙋 想出现在首页 Contributors → 按 [CONTRIBUTORS.md](CONTRIBUTORS.md) 自行申请（开 PR 即可）
