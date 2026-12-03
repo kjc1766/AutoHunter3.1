@@ -21,6 +21,32 @@ services:
       - ah_data:/app/data        # SQLite + 证据持久化（重启恢复依赖，勿删）
       - ah_work:/work            # worker 临时工作区
     restart: unless-stopped      # 崩溃自动重启，从 DB 恢复任务状态
+    # ---- 健康检查 ----
+    # 背景（2026-12-03 实测）：1.6G 小内存机器上 Chrome/Playwright 触发 OOM，
+    # 内核只杀了 chrome-headless 子进程，uvicorn 主进程还在 —— 于是 docker 认为
+    # 容器「活着」，restart: unless-stopped 根本不触发。实际表现：
+    #   docker ps          → Up 25 hours   （假的）
+    #   docker exec        → cannot exec in a stopped state（真相）
+    #   docker stats       → CPU=0.00% MEM=7MiB（真相）
+    #   Web               → 502
+    # 加 healthcheck 后至少状态可见（healthy/unhealthy），配合下面 cron 守护可自动重启。
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python -c "import urllib.request,sys;
+          sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:18800/health',timeout=5).status==200 else 1)"
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 180s      # 首次构建/启动较慢，给足 3 分钟
+    # ---- 内存上限 ----
+    # 不设上限时，OOM killer 会挑「分数最高」的子进程杀（实测杀的是 chrome），
+    # 主进程残留导致半死状态。设了上限后超限会整容器 OOM，触发 restart 策略。
+    # 默认 1200M：宿主机 1.6G 时留 ~400M 给系统；内存更大的机器可调高。
+    mem_limit: ${AUTOHUNTER_MEM_LIMIT:-1200m}
+    # 禁用容器内 Chrome 的共享内存爆涨（Playwright 常见 OOM 源）
+    shm_size: ${AUTOHUNTER_SHM_SIZE:-256m}
 
 volumes:
   ah_data:
