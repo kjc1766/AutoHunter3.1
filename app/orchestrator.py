@@ -197,6 +197,10 @@ QUEUE_TRANSIENT_PREFILTER_MAX_FAILURES = max(1, int(os.environ.get("QUEUE_TRANSI
 # 第 1 次受阻等 10 分钟再试，之后每次 ×3（10min → 30min → 1.5h → 4.5h），上限 6 小时。
 BLOCK_BACKOFF_BASE_SEC = float(os.environ.get("BLOCK_BACKOFF_BASE_SEC", "600"))
 BLOCK_BACKOFF_MAX_SEC = float(os.environ.get("BLOCK_BACKOFF_MAX_SEC", "21600"))
+# 同 host 受阻目标解冻节流（2026-12-09 山东女子学院事故）：单站派生几十条路线
+# 卡在同一前提（如后端整站 502），冷却到点后同时回队 → 派发洪峰 → tick_stalled。
+# 同一 host 每 STAGGER 秒才放行 1 条回队列。
+BLOCK_REVIVE_STAGGER_SEC = float(os.environ.get("BLOCK_REVIVE_STAGGER_SEC", "60"))
 # 受阻累计到这么多次仍未解除，才真正收敛为 dead（避免永远空耗预算）
 BLOCK_MAX_ATTEMPTS = max(1, int(os.environ.get("BLOCK_MAX_ATTEMPTS", "4")))
 # waiting 目标的总滞留上限（小时）。block_count 到 BLOCK_MAX_ATTEMPTS 才转 dead，
@@ -626,6 +630,8 @@ class TaskRunner:
         self._is_enterprise: bool = False
         # 派发前探活缓存：刚确认存活的 queued 目标短时间内不重复发包。
         self._queue_liveness_ok_until: dict[str, float] = {}
+        # 同 host 受阻目标解冻节流（2026-12-09 事故）：host -> 上次放行的 loop.time()
+        self._host_revive_last: dict[str, float] = {}
         # 5xx 冷却和失败次数写在 Target 上，重启不丢。
         # 端点池全部冷却时按 worker 返回的 retry-after 暂缓该目标，不消耗普通重试次数。
         self._llm_provider_retry_after: dict[str, float] = {}
@@ -1310,6 +1316,8 @@ class TaskRunner:
 
         revived: list[Target] = []
         converged: list[Target] = []
+        loop = asyncio.get_running_loop()
+        loop_now = loop.time()
         for t in rows:
             cnt = t.block_count or 0
             # 滞留超时兜底：blocked_at 缺失或条件无法解析时，目标会永远卡在 waiting。
@@ -1342,8 +1350,20 @@ class TaskRunner:
             # 指数退避：第 1 次 10 分钟，往后每次 ×3，上限 6 小时
             wait_sec = min(BLOCK_BACKOFF_BASE_SEC * (3 ** max(0, cnt - 1)), BLOCK_BACKOFF_MAX_SEC)
             blocked_at = t.blocked_at or now
-            if (now - blocked_at).total_seconds() < wait_sec:
+            elapsed = (now - blocked_at).total_seconds()
+            if elapsed < wait_sec:
                 continue
+            # 同 host 错峰解冻（2026-12-09 山东女子学院事故）：
+            # 单站协作派生几十条路线，卡在**同一个前提**（如后端整站 502），
+            # blocked_at 相近 → 冷却到点后 26 条同时回 queued，形成派发洪峰，
+            # 撑爆 TICK_DISPATCH_TIMEOUT 并触发 tick_stalled。
+            # 用实例级时间戳（跨 tick 持久）：同一 host 每 STAGGER 秒才放行 1 条，
+            # 不能用局部计数 —— 那样每轮 tick 重置，下一轮又会全部解冻。
+            hkey = (t.host or "").strip().lower() or "url:" + (t.url or "").strip().lower()
+            last_revive = self._host_revive_last.get(hkey, 0.0)
+            if loop_now - last_revive < BLOCK_REVIVE_STAGGER_SEC:
+                continue
+            self._host_revive_last[hkey] = loop_now
             t.status = "queued"
             t.verdict = ""
             t.assigned_worker = ""
@@ -1587,6 +1607,14 @@ class TaskRunner:
             if selected:
                 break
 
+            # 每批探活结束立刻落库。探活是网络 IO，而外层 _tick 用
+            # asyncio.wait_for(..., TICK_DISPATCH_TIMEOUT=45) 兜底；一旦整轮探活
+            # 拖过超时被 cancel，未提交的 dead/skipped 判定会随 session 关闭全部丢失，
+            # 下一轮同一批死站原样重新入队、重新探活 —— 实测 21 个 IPv6-only 死站
+            # 连刷 47 次「派发查询超时」，任务显示 running 但 0 worker 在跑。
+            # 每批 commit 让队列单调递减：超时最多损失当前这一批，不会形成无限循环。
+            await session.commit()
+
         if selected:
             target, probe = selected
             target.prefilter_retry_at = None
@@ -1707,17 +1735,34 @@ class TaskRunner:
         loop = asyncio.get_running_loop()
         now = loop.time()
         results: dict[str, dict] = {}
-        pending: list[tuple[str, str, str]] = []
+
+        # 缓存按 host 而非 target.id 共享（2026-12-09 山东女子学院事故）：
+        # 单站协作会给同一个 host 派生几十条路线（site_f01..f48 / site_js / site_logic…），
+        # 它们访问的是同一个入口，可达性结论完全一致。旧实现按 target.id 缓存，
+        # 32 条路线就探活 32 次 × 3 个 URL 变体 × (代理池轮转+直连+全局) →
+        # 单批 12 个就要几分钟，直接把 120s 的派发预算撑爆，触发 tick_stalled。
+        # 按 host 缓存后，同站第一条探活成功，其余全部复用，几秒完成。
+        def _cache_key(t: Target) -> str:
+            return (t.host or "").strip().lower() or "url:" + (t.url or "").strip().lower()
+
+        pending: list[tuple[str, str, str, str]] = []  # (target_id, cache_key, url, host)
+        probed_keys: set[str] = set()
         for target in targets:
-            if self._queue_liveness_ok_until.get(target.id, 0) > now:
+            key = _cache_key(target)
+            cached = self._queue_liveness_ok_until.get(key, 0)
+            if cached > now:
                 results[target.id] = {"alive": True, "url": target.url, "status": 0, "cached": True}
+            elif key in probed_keys:
+                # 本轮同 host 已有另一条路线在探活，等它结果（下面统一回填），不重复发请求
+                continue
             else:
-                pending.append((target.id, target.url, target.host))
+                probed_keys.add(key)
+                pending.append((target.id, key, target.url, target.host))
 
         if pending:
             sem = asyncio.Semaphore(max(1, QUEUE_LIVENESS_CONCURRENCY))
 
-            async def one(target_id: str, url: str, host: str) -> tuple[str, dict]:
+            async def one(target_id: str, key: str, url: str, host: str) -> tuple[str, str, dict]:
                 async with sem:
                     try:
                         res = await loop.run_in_executor(
@@ -1731,18 +1776,28 @@ class TaskRunner:
                             "status": 0,
                             "reason": f"派发前探活异常：{str(exc)[:180]}",
                         }
-                    return target_id, res
+                    return target_id, key, res
 
-            for target_id, res in await asyncio.gather(*(one(*item) for item in pending)):
+            host_results: dict[str, dict] = {}
+            for target_id, key, res in await asyncio.gather(*(one(*item) for item in pending)):
+                host_results[key] = res
                 if res.get("alive") and not res.get("skip"):
-                    self._queue_liveness_ok_until[target_id] = now + QUEUE_LIVENESS_CACHE_TTL
+                    self._queue_liveness_ok_until[key] = now + QUEUE_LIVENESS_CACHE_TTL
                 else:
-                    self._queue_liveness_ok_until.pop(target_id, None)
-                results[target_id] = res
+                    self._queue_liveness_ok_until.pop(key, None)
+
+            # 回填本轮同 host 被去重掉的其它路线
+            for target in targets:
+                if target.id in results:
+                    continue
+                key = _cache_key(target)
+                res = host_results.get(key)
+                if res is not None:
+                    results[target.id] = dict(res, cached=True)
 
         if len(self._queue_liveness_ok_until) > 1000:
             self._queue_liveness_ok_until = {
-                tid: until for tid, until in self._queue_liveness_ok_until.items() if until > now
+                k: until for k, until in self._queue_liveness_ok_until.items() if until > now
             }
         return results
 

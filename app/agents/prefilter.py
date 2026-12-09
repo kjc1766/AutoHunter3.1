@@ -176,32 +176,75 @@ def is_cdn_host(host: str) -> bool:
 
 
 def probe(url: str, timeout: float = 8.0) -> dict:
-    """探活：返回 {alive, status, server, body_len, is_spa}。失败则 alive=False。"""
+    """探活：返回 {alive, status, server, body_len, is_spa}。失败则 alive=False。
+
+    出口策略（2026-12-08 实测事故后加）：
+      优先走系统代理池 acquire() 轮转，连接类失败立即 report_failure，
+      连续失败会自动进 cooldown 摘除；池里全失败/未启用时回退全局 env 代理；
+      两者都不通才判 dead。
+
+      背景：全局 ALL_PROXY 单点曾两次失效 —— 代理仍能上百度，却已被目标
+      拉黑（对业务目标返回 RST）。32 个代理里只有 2 个能通东华目标，
+      靠池子轮转 + 失败摘除才能自动切到可用的那个，不再需要人工换代理。
+    """
+    def _parse(r) -> dict:
+        body = r.text or ""
+        server = r.headers.get("server", "").lower()
+        low = body.lower()
+        is_spa = (
+            len(body) < 3000
+            and ('id="app"' in low or 'id="root"' in low or "<script" in low)
+            and "<form" not in low
+            and "login" not in low
+        )
+        import re
+        m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+        title = (m.group(1).strip()[:200] if m else "")
+        return {
+            "alive": True, "status": r.status_code, "server": server,
+            "body_len": len(body), "is_spa": is_spa,
+            "title": title, "body_snippet": body[:4000],
+        }
+
+    dead = {"alive": False, "status": 0, "server": "", "body_len": 0,
+            "is_spa": False, "title": "", "body_snippet": ""}
+    tried: set[str] = set()
+
+    # 1) 系统代理池轮转：最多试 4 个出口，失败即上报（连续失败自动冷却摘除）
     try:
-        with capped_resolution():
-            with httpx.Client(timeout=timeout, verify=False, follow_redirects=True) as c:
-                r = c.get(url, headers=BROWSER_HEADERS)
-                body = r.text or ""
-                server = r.headers.get("server", "").lower()
-                # 粗判 SPA/纯前端：body 很短 + 含 <div id=app/root> + 几乎无表单/接口痕迹
-                low = body.lower()
-                is_spa = (
-                    len(body) < 3000
-                    and ('id="app"' in low or 'id="root"' in low or "<script" in low)
-                    and "<form" not in low
-                    and "login" not in low
-                )
-                import re
-                m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
-                title = (m.group(1).strip()[:200] if m else "")
-                return {
-                    "alive": True, "status": r.status_code, "server": server,
-                    "body_len": len(body), "is_spa": is_spa,
-                    "title": title, "body_snippet": body[:4000],
-                }
+        from app import proxy_service
+        for _ in range(4):
+            got = proxy_service.acquire(exclude_ids=tried)
+            if not got:
+                break
+            tried.add(got["id"])
+            try:
+                with capped_resolution():
+                    # 显式 proxy 且 trust_env=False：避免叠加全局 ALL_PROXY 形成双跳
+                    with httpx.Client(timeout=timeout, verify=False,
+                                      follow_redirects=True, proxy=got["url"],
+                                      trust_env=False) as c:
+                        return _parse(c.get(url, headers=BROWSER_HEADERS))
+            except Exception:
+                proxy_service.report_failure(got["id"])
     except Exception:
-        return {"alive": False, "status": 0, "server": "", "body_len": 0,
-                "is_spa": False, "title": "", "body_snippet": ""}
+        pass
+
+    # 2) 回退出口：直连 与 全局 env 代理，谁通用谁。
+    # 2026-12-08 山东女子学院事故：jwxt.sdwu.edu.cn 直连 302/0.13s 正常，
+    # 但全局 ALL_PROXY 指向的代理对它不通（10s 超时）。旧代码只用 trust_env=True
+    # 回退，等于还是走那个代理 —— 直连可达的目标被误判 dead，任务随即空转。
+    # 显式 trust_env=False 才是真直连，必须单独试一次。
+    for proxies in ({}, None):  # {} = 显式禁用代理直连；None = 读全局 env
+        try:
+            with capped_resolution():
+                with httpx.Client(timeout=timeout, verify=False,
+                                  follow_redirects=True,
+                                  trust_env=(proxies is None)) as c:
+                    return _parse(c.get(url, headers=BROWSER_HEADERS))
+        except Exception:
+            continue
+    return dead
 
 
 def should_skip(host: str, url: str) -> tuple[bool, str]:

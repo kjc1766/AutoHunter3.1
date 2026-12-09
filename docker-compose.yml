@@ -17,6 +17,13 @@ services:
     environment:
       - DB_PATH=/app/data/autohunter.db
       - WORKER_WORK_ROOT=/work
+      # ---- 派发探活超时预算（2026-12-07 实测事故）----
+      # _pop_queued 内含网络探活，被 _tick 的 wait_for 包在同一个超时里。
+      # 1.6G 小机器并发只有 4，21 个不可达目标要 3 波 × 18.3s ≈ 55s，
+      # 超过默认 45s 就被掐断，且判定未落库 → 下一轮原样重来，永久空转。
+      # 放宽外层预算 + 压短单次探活，双保险；配合 orchestrator 每批 commit 根治。
+      - TASK_TICK_DISPATCH_TIMEOUT=${TASK_TICK_DISPATCH_TIMEOUT:-120}
+      - QUEUE_LIVENESS_TIMEOUT=${QUEUE_LIVENESS_TIMEOUT:-3}
     volumes:
       - ah_data:/app/data        # SQLite + 证据持久化（重启恢复依赖，勿删）
       - ah_work:/work            # worker 临时工作区
